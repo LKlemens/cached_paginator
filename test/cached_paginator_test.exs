@@ -179,6 +179,146 @@ defmodule CachedPaginatorTest do
     end
   end
 
+  describe "get_or_create/4 fetch" do
+    test "goes on when the caller that started it is killed", %{cache: cache} do
+      test = self()
+      filters = [status: :active]
+      {first, _ref} = spawn_monitor(fn -> get_blocked(cache, filters, test) end)
+      assert_receive {:fetching, fetch}
+
+      waiting = Task.async(fn -> get_blocked(cache, filters, test) end)
+      wait_for_waiters(cache, 2)
+      Process.exit(first, :kill)
+      assert_receive {:DOWN, _ref, :process, ^first, :killed}
+      send(fetch, :go_on)
+
+      assert {{_table, _key, 1}, _cursor} = Task.await(waiting, 1_000)
+      refute_received {:fetching, _another}
+    end
+
+    test "is kept when every caller is killed", %{cache: cache} do
+      test = self()
+      filters = [status: :active]
+      {only, _ref} = spawn_monitor(fn -> get_blocked(cache, filters, test) end)
+      assert_receive {:fetching, fetch}
+      Process.exit(only, :kill)
+      assert_receive {:DOWN, _ref, :process, ^only, :killed}
+      send(fetch, :go_on)
+
+      task =
+        Task.async(fn ->
+          CachedPaginator.get_or_create(cache, filters, fn -> [{1, "id1"}] end)
+        end)
+
+      assert {{_table, _key, 1}, _cursor} = Task.await(task, 1_000)
+    end
+
+    test "runs once for many callers", %{cache: cache} do
+      test = self()
+
+      tasks =
+        for _ <- 1..100, do: Task.async(fn -> get_blocked(cache, [status: :active], test) end)
+
+      assert_receive {:fetching, fetch}
+      wait_for_waiters(cache, 100)
+      send(fetch, :go_on)
+
+      assert [_one_answer] = tasks |> Task.await_many(1_000) |> Enum.uniq()
+      refute_received {:fetching, _another}
+    end
+
+    test "does not hold up another filter, a store or a lookup", %{cache: cache} do
+      test = self()
+      slow = Task.async(fn -> get_blocked(cache, [status: :active], test) end)
+      assert_receive {:fetching, fetch}
+
+      assert {{_table, _key, 0}, _cursor} =
+               CachedPaginator.get_or_create(cache, [status: :closed], fn -> [] end)
+
+      CachedPaginator.store(cache, [status: :open], [{1, "id1"}])
+      assert {:ok, _location, _key} = CachedPaginator.get(cache, status: :open)
+
+      send(fetch, :go_on)
+      Task.await(slow, 1_000)
+    end
+
+    test "raises its error in every caller, then the next call fetches again", %{cache: cache} do
+      test = self()
+
+      failing = fn ->
+        send(test, {:fetching, self()})
+        receive do: (:go_on -> raise(ArgumentError, "no such column"))
+      end
+
+      tasks =
+        for _ <- 1..2 do
+          Task.async(fn ->
+            assert_raise ArgumentError, "no such column", fn ->
+              CachedPaginator.get_or_create(cache, [status: :active], failing)
+            end
+          end)
+        end
+
+      assert_receive {:fetching, fetch}
+      wait_for_waiters(cache, 2)
+      send(fetch, :go_on)
+      Task.await_many(tasks, 1_000)
+
+      assert {{_table, _key, 1}, _cursor} =
+               CachedPaginator.get_or_create(cache, [status: :active], fn -> [{1, "id1"}] end)
+    end
+
+    test "fails its callers when it is killed", %{cache: cache} do
+      test = self()
+
+      task =
+        Task.async(fn -> catch_exit(get_blocked(cache, [status: :active], test)) end)
+
+      assert_receive {:fetching, fetch}
+      Process.exit(fetch, :kill)
+
+      assert Task.await(task, 1_000) == :killed
+
+      assert {_location, _cursor} =
+               CachedPaginator.get_or_create(cache, [status: :active], fn -> [] end)
+    end
+
+    test "is stopped at the fetch timeout, then the next call fetches again" do
+      cache = :"test_cache_#{:erlang.unique_integer([:positive])}"
+      start_supervised!({CachedPaginator, name: cache, fetch_timeout: 50})
+      test = self()
+
+      stuck = fn ->
+        send(test, {:fetching, self()})
+        Process.sleep(:infinity)
+      end
+
+      assert {:timeout, _call} =
+               catch_exit(CachedPaginator.get_or_create(cache, [status: :active], stuck))
+
+      assert_received {:fetching, fetch}
+      ref = Process.monitor(fetch)
+      assert_receive {:DOWN, ^ref, :process, ^fetch, _reason}
+
+      assert {{_table, _key, 1}, _cursor} =
+               CachedPaginator.get_or_create(cache, [status: :active], fn -> [{1, "id1"}] end)
+    end
+
+    test "has the caller, and the caller's callers, in its $callers", %{cache: cache} do
+      test = self()
+
+      task =
+        Task.async(fn ->
+          fetch_fn = fn -> send(test, {:callers, Process.get(:"$callers")}) && [] end
+          CachedPaginator.get_or_create(cache, [status: :active], fetch_fn)
+        end)
+
+      Task.await(task, 1_000)
+      assert_received {:callers, callers}
+      assert callers == [task.pid, test]
+    end
+  end
+
   describe "fetch_after/4" do
     test "returns items in sort key order", %{cache: cache} do
       filters = [status: :active]
@@ -616,6 +756,23 @@ defmodule CachedPaginatorTest do
       assert_receive {:store, %{count: 2, duration: _}, %{cache: ^cache}}, 1000
 
       :telemetry.detach(ref)
+    end
+  end
+
+  # a fetch that tells the test process it started, and answers one item once told to go on
+  defp get_blocked(cache, filters, test) do
+    CachedPaginator.get_or_create(cache, filters, fn ->
+      send(test, {:fetching, self()})
+      receive do: (:go_on -> [{1, "id1"}])
+    end)
+  end
+
+  defp wait_for_waiters(cache, count) do
+    waiting = for {_hash, fetch} <- :sys.get_state(cache).fetches, _ <- fetch.waiters, do: 1
+
+    if length(waiting) < count do
+      Process.sleep(1)
+      wait_for_waiters(cache, count)
     end
   end
 end
