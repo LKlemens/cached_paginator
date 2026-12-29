@@ -28,7 +28,7 @@ User C: GET /items?filters=X&page=1  → O(1) ETS lookup, no query
 ### Key Features
 
 - **Query caching**: Run expensive query once, serve all page requests from cache
-- **Locking**: When User A triggers a query, Users B and C wait for it to complete and reuse the same result (no thundering herd)
+- **One fetch per filter**: When User A triggers a query, Users B and C wait for it to complete and reuse the same result (no thundering herd)
 - **Keyset pagination**: Cursor encodes last sort key, stable across cache transitions
 - **TTL + sweep**: Configurable TTL with periodic cleanup
 - **ETS pool**: Pre-initialized pool of shared `ordered_set` tables (round-robin)
@@ -128,13 +128,22 @@ The `ordered_set` table type keeps keys sorted by Erlang term ordering. Combined
 
 Cache entries expire after `ttl` milliseconds (default: 500ms). A periodic sweep runs every `sweep_interval` ms to clean up expired entries.
 
-### Locking (Thundering Herd Prevention)
+### One Fetch per Filter (Thundering Herd Prevention)
 
 When multiple users request the same uncached data simultaneously:
 
-1. First request acquires lock and runs query
-2. Concurrent requests wait (poll every 50ms)
+1. The cache process starts the query once, in a process of its own
+2. Concurrent requests wait for the cache process to answer
 3. Once cached, all waiting requests get the same result
+
+The query belongs to the cache process, not to the request that started it:
+
+- A request killed while it waits changes nothing for the others.
+- An error the query raises is raised in every waiting request, and nothing is cached.
+- A query that runs past `fetch_timeout` is stopped, and its requests exit with `{:timeout, _}`.
+- The next request after an error or a timeout starts a new query.
+
+The query runs outside the caller, so it does not see the caller's process dictionary. The caller is in its `$callers`, which Ecto's sandbox and most mock libraries follow.
 
 ### ETS Pool
 
@@ -159,6 +168,7 @@ Tables are pre-initialized at startup and assigned to new cache entries via roun
 | `:ttl` | 500 | Cache entry TTL (ms) |
 | `:sweep_interval` | 5_000 | Cleanup interval (ms) |
 | `:pool_size` | 100 | Pre-initialized ETS tables |
+| `:fetch_timeout` | 30_000 | How long a query may run before it is stopped (ms) |
 
 When using `use CachedPaginator, otp_app: :my_app`, config is resolved in order: defaults → app env → runtime opts.
 

@@ -12,7 +12,8 @@ defmodule CachedPaginator do
   ## Features
 
   - **Query caching**: Run expensive query once, serve all page requests from cache
-  - **Locking**: Concurrent requests for same data wait for ongoing query
+  - **One fetch per filter**: Concurrent requests for the same data wait for the ongoing query, which
+    the cache process owns: it goes on when the request that started it is killed
   - **Keyset pagination**: Cursor encodes last sort key, stable across cache transitions
   - **Telemetry**: Full observability (hits, misses, table count, memory usage)
 
@@ -49,7 +50,8 @@ defmodule CachedPaginator do
         name: :my_cache,           # required
         ttl: 300,                  # ms, default: 300
         sweep_interval: 5_000,     # ms, default: 5_000
-        pool_size: 100             # default: 100
+        pool_size: 100,            # default: 100
+        fetch_timeout: 30_000      # ms, default: 30_000
       )
   """
 
@@ -152,7 +154,7 @@ defmodule CachedPaginator do
   @default_ttl 500
   @default_sweep_interval 5_000
   @default_pool_size 100
-  @wait_poll_interval 50
+  @default_fetch_timeout 30_000
 
   @type filters :: term()
   @type cache_key :: {filter_hash :: binary(), created_at :: integer()}
@@ -172,6 +174,8 @@ defmodule CachedPaginator do
   - `:ttl` - TTL in ms for cache entries (default: 300)
   - `:sweep_interval` - Interval in ms for cleanup sweep (default: 5_000)
   - `:pool_size` - Number of pre-initialized ETS tables (default: 100)
+  - `:fetch_timeout` - How long in ms a `get_or_create/4` fetch may run before it is stopped
+    (default: 30_000)
   """
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts) do
@@ -201,11 +205,20 @@ defmodule CachedPaginator do
   The cursor encodes the last sort key from previous `fetch_after` calls. When the
   underlying data changes (cache miss), the last sort key is preserved in the new
   cursor so keyset pagination continues seamlessly.
+
+  ## Fetching
+
+  On a miss `fetch_fn` runs once per `filters`, in a process of its own (the caller is in its
+  `:"$callers"`), and every caller that asks meanwhile gets its result. It runs to its end even when
+  the callers die.
+
+  An error `fetch_fn` raises is raised in every waiting caller, and nothing is cached. A fetch that
+  runs past `:fetch_timeout` is stopped, and its callers exit with `{:timeout, _}`. The next call
+  after either fetches again.
   """
   @spec get_or_create(name(), filters(), (-> [tuple()]), cursor() | nil) ::
           {cache_location(), cursor()}
   def get_or_create(name, filters, fetch_fn, cursor \\ nil) do
-    config = get_config(name)
     filter_hash = filter_hash(filters)
     decoded_cursor = decode_cursor(cursor)
 
@@ -220,7 +233,7 @@ defmodule CachedPaginator do
         last_sort_key = extract_last_sort_key(decoded_cursor)
 
         {data, cache_key} =
-          locked_fetch_and_store(name, filters, fetch_fn, config)
+          fetch_and_store(name, filters, filter_hash, fetch_fn)
 
         new_cursor = encode_cursor(cache_key, last_sort_key)
         {data, new_cursor}
@@ -422,27 +435,15 @@ defmodule CachedPaginator do
     end
   end
 
-  defp locked_fetch_and_store(name, filters, fetch_fn, config) do
-    filter_hash = filter_hash(filters)
+  defp fetch_and_store(name, filters, filter_hash, fetch_fn) do
+    callers = [self() | Process.get(:"$callers", [])]
 
-    if :ets.insert_new(config.locks, {filter_hash, true}) do
-      try do
-        start_time = System.monotonic_time()
-        items = fetch_fn.()
-        duration = System.monotonic_time() - start_time
-
-        CachedPaginator.Telemetry.emit_store(name, filter_hash, length(items), duration)
-        store(name, filters, items)
-      after
-        :ets.delete(config.locks, filter_hash)
-      end
-    else
-      Process.sleep(@wait_poll_interval)
-
-      case get(name, filters) do
-        {:ok, data, cache_key} -> {data, cache_key}
-        :miss -> locked_fetch_and_store(name, filters, fetch_fn, config)
-      end
+    # no timeout here: the cache process answers every caller, by `:fetch_timeout` at the latest
+    case GenServer.call(name, {:fetch, filters, filter_hash, fetch_fn, callers}, :infinity) do
+      {:ok, stored} -> stored
+      {:raised, kind, reason, stacktrace} -> :erlang.raise(kind, reason, stacktrace)
+      {:down, reason} -> exit(reason)
+      :timeout -> exit({:timeout, {__MODULE__, :get_or_create, [name, filters]}})
     end
   end
 
@@ -460,18 +461,16 @@ defmodule CachedPaginator do
     ttl = Keyword.get(opts, :ttl, @default_ttl)
     sweep_interval = Keyword.get(opts, :sweep_interval, @default_sweep_interval)
     pool_size = Keyword.get(opts, :pool_size, @default_pool_size)
+    fetch_timeout = Keyword.get(opts, :fetch_timeout, @default_fetch_timeout)
 
     # create unique ETS table names for this instance
     registry = :"#{name}_registry"
     latest_index = :"#{name}_latest_index"
-    locks = :"#{name}_locks"
 
     # all cache entries for expiration sweep: {cache_key, table, size}
     :ets.new(registry, [:set, :public, :named_table, read_concurrency: true])
     # O(1) lookup for most recent entry per filter: {filter_hash, created_at, table, size}
     :ets.new(latest_index, [:set, :public, :named_table, read_concurrency: true])
-    # mutex for deduplicating concurrent fetches: {filter_hash, true}
-    :ets.new(locks, [:set, :public, :named_table])
 
     # pool of shared ordered_set tables holding cached data: {{cache_key, sort_key}, value}
     pool =
@@ -483,7 +482,6 @@ defmodule CachedPaginator do
       name: name,
       registry: registry,
       latest_index: latest_index,
-      locks: locks,
       ttl: ttl,
       pool_size: pool_size
     }
@@ -497,7 +495,10 @@ defmodule CachedPaginator do
       sweep_interval: sweep_interval,
       pool: pool,
       next_table: 0,
-      sweep_ref: nil
+      sweep_ref: nil,
+      fetch_timeout: fetch_timeout,
+      # running fetches: filter_hash => %{filters, pid, ref, timer, waiters}
+      fetches: %{}
     }
 
     {:ok, state}
@@ -510,12 +511,27 @@ defmodule CachedPaginator do
   end
 
   @impl true
+  def handle_call({:fetch, filters, filter_hash, fetch_fn, callers}, from, state) do
+    case {state.fetches, get(state.config.name, filters)} do
+      # a fetch that ended after the caller's own lookup
+      {_fetches, {:ok, location, cache_key}} ->
+        {:reply, {:ok, {location, cache_key}}, state}
+
+      {%{^filter_hash => _running}, :miss} ->
+        {:noreply, update_in(state.fetches[filter_hash].waiters, &[from | &1])}
+
+      {_fetches, :miss} ->
+        fetch = start_fetch(filters, filter_hash, fetch_fn, callers, state)
+        {:noreply, put_in(state.fetches[filter_hash], %{fetch | waiters: [from]})}
+    end
+  end
+
+  @impl true
   def handle_call(:clear, _from, state) do
     %{config: config, pool: pool} = state
 
     :ets.delete_all_objects(config.registry)
     :ets.delete_all_objects(config.latest_index)
-    :ets.delete_all_objects(config.locks)
 
     Enum.each(pool, &:ets.delete_all_objects/1)
 
@@ -534,6 +550,40 @@ defmodule CachedPaginator do
     }
 
     {:reply, stats, state}
+  end
+
+  @impl true
+  def handle_info({:fetched, filter_hash, pid, result}, state) do
+    case state.fetches do
+      %{^filter_hash => %{pid: ^pid} = fetch} ->
+        {answer, state} =
+          case result do
+            {:ok, items} ->
+              {stored, state} = do_store(fetch.filters, items, state)
+              {{:ok, stored}, state}
+
+            raised ->
+              {raised, state}
+          end
+
+        {:noreply, end_fetch(state, filter_hash, answer)}
+
+      # stopped as it sent this
+      _fetches ->
+        {:noreply, state}
+    end
+  end
+
+  @impl true
+  def handle_info({:fetch_timeout, filter_hash, pid}, state) do
+    case state.fetches do
+      %{^filter_hash => %{pid: ^pid}} ->
+        Process.exit(pid, :kill)
+        {:noreply, end_fetch(state, filter_hash, :timeout)}
+
+      _fetches ->
+        {:noreply, state}
+    end
   end
 
   @impl true
@@ -591,6 +641,50 @@ defmodule CachedPaginator do
     Logger.warning("sweep task crashed: #{inspect(reason)}")
     schedule_sweep(state.sweep_interval)
     {:noreply, %{state | sweep_ref: nil}}
+  end
+
+  # a fetch killed before it could answer
+  @impl true
+  def handle_info({:DOWN, ref, :process, _pid, reason}, state) do
+    case Enum.find(state.fetches, fn {_filter_hash, fetch} -> fetch.ref == ref end) do
+      {filter_hash, _fetch} -> {:noreply, end_fetch(state, filter_hash, {:down, reason})}
+      nil -> {:noreply, state}
+    end
+  end
+
+  # Runs outside the cache process, which goes on storing and answering, and monitored, not linked: a
+  # failed fetch must not take the cache down.
+  defp start_fetch(filters, filter_hash, fetch_fn, callers, state) do
+    cache = self()
+    name = state.config.name
+
+    {pid, ref} =
+      spawn_monitor(fn ->
+        Process.put(:"$callers", callers)
+        send(cache, {:fetched, filter_hash, self(), run_fetch(name, filter_hash, fetch_fn)})
+      end)
+
+    timer = Process.send_after(self(), {:fetch_timeout, filter_hash, pid}, state.fetch_timeout)
+    %{filters: filters, pid: pid, ref: ref, timer: timer, waiters: []}
+  end
+
+  defp run_fetch(name, filter_hash, fetch_fn) do
+    start_time = System.monotonic_time()
+    items = fetch_fn.()
+    duration = System.monotonic_time() - start_time
+
+    CachedPaginator.Telemetry.emit_store(name, filter_hash, length(items), duration)
+    {:ok, items}
+  catch
+    kind, reason -> {:raised, kind, reason, __STACKTRACE__}
+  end
+
+  defp end_fetch(state, filter_hash, answer) do
+    {fetch, fetches} = Map.pop!(state.fetches, filter_hash)
+    Process.demonitor(fetch.ref, [:flush])
+    Process.cancel_timer(fetch.timer)
+    Enum.each(fetch.waiters, &GenServer.reply(&1, answer))
+    %{state | fetches: fetches}
   end
 
   defp do_store(filters, items, state) do
